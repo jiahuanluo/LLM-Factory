@@ -8,6 +8,8 @@
 
 以退出码 0 且最后 JSON tested=true 为算子测试通过。CPU eager 仅用于功能调试。失败时报告设备、解释器、包和报错，检查驱动、torch 与扩展版本、精度和 head_dim；先征得同意再更换环境或回退。V100 使用 fp16，仓库 FA2 要求 sm80+。
 
+后端确定后，按 [单机多卡启动](distributed.md) 读取实际可见卡数并默认使用全部卡。算子探测本身为单进程，训练启动采用对应的分布式方式。
+
 ## 改造给定模型
 
 1. 读取用户模型 config.json、auto_map、原始 modeling 和配置类。确认 run_classification.py 的 AutoModelForSequenceClassification 能加载它。保留原 tokenizer、位置编码、分类池化、投影参数名和形状。仅为可信且审查过的自定义代码开启 trust_remote_code。

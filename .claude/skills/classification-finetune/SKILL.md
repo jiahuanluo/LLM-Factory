@@ -16,7 +16,7 @@ description: 在 LLM-Factory 中根据用户文本、标签和预训练模型微
 - 检查空文本、缺失标签、重复文本跨集泄漏、各类样本数。只有无标签文本时先确认监督信号。单文件按用户认可的规则划分验证集，记录随机种子，按实体或时间隔离有依赖的样本。保留原文件。
 - 显式设置 text_column_names 和 label_column_name；分类用整数类别，列表标签用 JSON 数组，连续目标设置 do_regression: true。浮点标签需确认语义，默认分类逻辑会转整数。确认 tokenizer 能处理给定文本或 token。
 - 训练前执行 [后端选择和模型适配](references/attention.md)。仅交付代码时无需权重，说明待验证项。预测和恢复优先复用已保存的模型实现及标签映射。
-- 交付任务 YAML、适配代码位置、实际验证结果、启动命令和输出路径。只要求生成方案时停在交付；要求训练时先跑小样本再按资源启动。
+- 交付任务 YAML、适配代码位置、实际验证结果、启动命令和输出路径。只要求生成方案时停在交付；要求训练时遵循用户的试跑选择，再按实际可见卡数启动。
 
 
 按顺序执行下列环节。跳步是训练任务翻车的主要来源——配置错误往往要等到
@@ -62,17 +62,15 @@ description: 在 LLM-Factory 中根据用户文本、标签和预训练模型微
 UNK 占比超 10% 直接终止并标注 split 名。这几乎总是 tokenizer 与数据语言不匹配
 （如英文 tokenizer 配中文数据）——正确动作是核对用户模型配套的 tokenizer 和输入格式，与用户确认后修正。
 
-## 4. 启动
+## 4. 默认使用全部可见加速卡
 
-```bash
-# 单卡
-python run_classification.py my_config.yaml
-# 多卡（NUM_DEVICES 取已分配的可见卡数）
-torchrun --nproc_per_node "$NUM_DEVICES" run_classification.py my_config.yaml
-```
+先执行 [单机多卡启动](references/distributed.md)。在实际训练节点检测所选设备类型的可见卡数，默认全部用于训练，常见为 8 张，按实测数设置 NUM_DEVICES。NPU 采用 Fusion Attention 和 HCCL，GPU 采用 xFormers 和 NCCL；FlashAttention 遵循显式请求规则。同一次训练使用一种设备类型。用户明确指定卡数、卡号或调度器限制时遵循这些限制。
 
-- 训练日志自动写入 `output_dir/train.log`（含异常完整 traceback），无需手动重定向。
-- 不要用管道/缓冲包装 stdout：tqdm 进度条是判断训练是否卡死的主要信号。
+多卡由 torchrun 启动，每卡一个进程，由 Trainer/Accelerate 按 LOCAL_RANK 绑定设备。试跑与正式训练采用相同的卡数和分布式方式。只有一张可见卡时直接用 Python 启动。检测不到可用加速卡时说明情况，由用户决定是否使用 CPU。
+
+- 启动前告知设备类型、实际卡数、每卡批量、梯度累积和有效总批量。
+- 训练日志自动写入 output_dir/train.log。核对 WORLD_SIZE 等于实际卡数，各 rank 已绑定不同的卡并进入训练。
+- 不要用管道或缓冲包装 stdout；保留进度显示。验证、保存和预计完成时间按多卡实测更新。
 
 ## 5. 监控与恢复
 
