@@ -1,9 +1,23 @@
 ---
 name: classification-finetune
-description: 文本分类微调全流程操作手册（run_classification.py）：配置编写、训练启动、监控、指标解读、预测、断点恢复。只要用户提到微调、训练、finetune、跑分类/风控模型、AUC/KS/F1、出预测、predict、恢复训练、显存不够、训练太慢，即使没有点名"分类"二字也应使用本 skill。不覆盖 run_mlm.py 的掩码语言模型预训练。
+description: 在 LLM-Factory 中根据用户文本、标签和预训练模型微调分类、多标签或回归任务，适配 GPU xFormers、昇腾 NPU Fusion Attention 或显式请求的 FlashAttention，支持评估、预测和恢复训练。
 ---
 
 # 分类微调全流程（run_classification.py）
+## 必须先检查数据隔离
+
+任何试跑、训练、续训或评估前，先执行 [数据隔离红线](references/data-isolation.md)。严禁验证集、测试集、OOT 及其衍生样本进入训练。OOT 仅限方案冻结后独立评估。发现泄漏或关键划分不明时停止并报告。此规则优先于下文和新手示例。
+
+首次使用、用户说“带我训练”或只描述业务目标时，完成隔离检查后读并执行 [新手引导](references/beginner.md)，试跑使用独立目录，以该指南为准。
+## 从文本开始
+
+用户只需描述任务并给出数据、预训练模型位置。例如「用 /data/comments.jsonl 的 text 和 label 微调 /models/base 做三分类，自动选加速」。从仓库根目录执行，先看 configs/example_cls.yaml 和 run_classification.py。报告数据规模、标签分布、模型类型及运行环境，只追问无法从输入确定的信息。
+
+- 检查空文本、缺失标签、重复文本跨集泄漏、各类样本数。只有无标签文本时先确认监督信号。单文件按用户认可的规则划分验证集，记录随机种子，按实体或时间隔离有依赖的样本。保留原文件。
+- 显式设置 text_column_names 和 label_column_name；分类用整数类别，列表标签用 JSON 数组，连续目标设置 do_regression: true。浮点标签需确认语义，默认分类逻辑会转整数。确认 tokenizer 能处理给定文本或 token。
+- 训练前执行 [后端选择和模型适配](references/attention.md)。仅交付代码时无需权重，说明待验证项。预测和恢复优先复用已保存的模型实现及标签映射。
+- 交付任务 YAML、适配代码位置、实际验证结果、启动命令和输出路径。只要求生成方案时停在交付；要求训练时先跑小样本再按资源启动。
+
 
 按顺序执行下列环节。跳步是训练任务翻车的主要来源——配置错误往往要等到
 第一个 epoch 结束才爆，浪费的是小时级时间。
@@ -11,10 +25,9 @@ description: 文本分类微调全流程操作手册（run_classification.py）�
 ## 1. 先确认三件事（缺一就问，不要猜）
 
 1. **目标**：训练新模型 / 只出预测 / 只评估已有 checkpoint？
-2. **数据**：路径 + label 形态。label 是整数 → 单标签分类；浮点 → 回归；
+2. **数据**：路径 + label 形态。label 是整数 → 单标签分类；浮点 → 确认是否回归；
    列表 → 多标签。这决定 problem_type 与指标，猜错整个任务就错了。
-3. **模型**：基座路径。models/ 下各目录语义差异很大（官方权重 vs 自研架构
-   vs 提速变体），选择依据见 `references/config-guide.md` §模型选择。
+3. **模型**：只加载用户指定的预训练模型。缺路径就询问，缺权重就停止微调。禁止使用模板默认模型、自动下载替代模型或随机初始化主干。新任务头可按任务初始化。
 
 ## 2. 编写配置
 
@@ -35,28 +48,27 @@ description: 文本分类微调全流程操作手册（run_classification.py）�
   多验证集必须带 split 前缀 `eval_validation_0_auc`。格式不符起跑后才报错。
 - 回归任务配 `load_best_model_at_end` 时记得 `greater_is_better: false`（mse 越小越好）。
 
-## 3. 起跑前 smoke（必做）
+## 3. 由用户选择是否试跑
 
-用小规模先跑通全链路再放真任务：
+已明确选择时直接遵循。未说明且准备启动时问一次：「要先试跑吗？可以选先试跑再正式训练、只试跑、直接正式训练。试跑能提前发现配置问题，也能估算验证需要多久。」等待选择期间可检查数据和配置。所有模式都要执行数据隔离检查。直接正式训练时跳过额外训练和测速，使用正式运行中的观测更新估计。
 
-```bash
-python run_classification.py my_config.yaml --max_steps 2 --per_device_train_batch_size 8
-```
+选择试跑时，沿用正式入口和硬件，使用独立配置、独立输出目录和有代表性的小样本。按新手指南跑两步并触发验证和保存。两步只能检查流程；需要测速时向用户说明额外开销，采集稳定训练步和有代表性的验证批次。只试跑则交付结果和正式命令后停止。先试跑再训练时检查通过后使用正式配置和全新正式目录。
 
-理由：tokenize → 训练 → 评估 → 保存任何一环的配置错误，都能在两分钟内暴露，
-而不是烧完一个 epoch。smoke 通过后原命令去掉 `--max_steps` 正式跑。
+## 训练耗时预估
+
+按 [分阶段耗时估算](references/runtime.md) 调用 scripts/estimate_time.py。启动前说明可用依据，启动后分开计算纯训练、周期验证、额外末尾评估和保存。首次验证与保存完成后更新预计完成时间。进度条仅作参考。
 
 注意 UNK 检查的行为：脚本自动对 raw_datasets 里**所有 split** 各采样 100 条，
 UNK 占比超 10% 直接终止并标注 split 名。这几乎总是 tokenizer 与数据语言不匹配
-（如英文 tokenizer 配中文数据）——正确动作是换 tokenizer，不是调阈值绕过。
+（如英文 tokenizer 配中文数据）——正确动作是核对用户模型配套的 tokenizer 和输入格式，与用户确认后修正。
 
 ## 4. 启动
 
 ```bash
 # 单卡
 python run_classification.py my_config.yaml
-# 多卡
-torchrun --nproc_per_node 8 run_classification.py my_config.yaml
+# 多卡（NUM_DEVICES 取已分配的可见卡数）
+torchrun --nproc_per_node "$NUM_DEVICES" run_classification.py my_config.yaml
 ```
 
 - 训练日志自动写入 `output_dir/train.log`（含异常完整 traceback），无需手动重定向。
@@ -66,8 +78,7 @@ torchrun --nproc_per_node 8 run_classification.py my_config.yaml
 
 - 看进度：`tail -f <output_dir>/train.log` 或 TensorBoard
   `tensorboard --logdir <output_dir>/runs`。
-- **中断后直接重跑同命令**：自动从 output_dir 最新 checkpoint 恢复，
-  不需要手动指定 `--resume_from_checkpoint`。
+- 中断后重跑同命令会尝试恢复最新 checkpoint，并核对 run_manifest.json。缺少记录的旧实验需要核实来源后迁移记录，数据或模型改变则使用新实验目录。
 - 多卡无 INFO 日志是正常的（非 rank0 只输出 ERROR）。
 
 ## 6. 指标解读（重要语义）
@@ -80,8 +91,8 @@ torchrun --nproc_per_node 8 run_classification.py my_config.yaml
 
 ## 7. 预测输出
 
-- 输出 `output_dir/predict_results.csv`：保留原始非文本列 + `prediction` 列
-  （二分类 = 正类概率；多分类 = 标签名；多标签 = 各标签 sigmoid 概率；回归 = 预测值）。
+- 输出 `output_dir/predict_results.csv`，保留原始非文本列（移除 label 和显式排除列），预测字段按任务区分
+  （二分类 = 正类概率；多分类 = prediction_label 与 prediction_prob；多标签 = 各标签的 {label}_prob；回归 = 预测值）。
 - 多测试集（`test_file` 逗号分隔）→ `predict_results_test_0.csv`、`predict_results_test_1.csv` ...
 
 ## 8. 调优与排障
@@ -97,7 +108,15 @@ torchrun --nproc_per_node 8 run_classification.py my_config.yaml
 
 - **多分类**（整数 label 且类别 > 2）优先用专用脚本 `run_multiclass_classification.py`
   （eval 同时输出 accuracy + AUC，无需 metric_name 二选一），配置参考
-  `configs/mc_cls_example.yaml`；本 skill 只覆盖 run_classification.py。
+  `configs/mc_cls_example.yaml`；本 skill 同时覆盖这两个分类入口，试跑和正式训练保持同一入口。
 - MLM 继续预训练（run_mlm.py）不在本 skill 范围。
 - `run_classification_official.py` 是 HF 原版参考副本，不用于日常训练。
 - 修改训练脚本本身（加功能/改逻辑）不是本 skill 的用途——那是代码任务。
+
+## 工作空间与实验约束
+
+技能随项目使用。先从技能位置或当前工作目录向上定位同时包含 run_classification.py 和 configs 的仓库根目录，再在该目录运行。禁止依赖 71 的路径或解释器。检查当前 Python、torch、Transformers、驱动、扩展库、可见卡和磁盘余量，优先使用团队已有环境。
+
+禁止擅自替换用户模型、修改原数据、为提高指标删除难例、覆盖旧产物或改变公共依赖。ignore_mismatched_sizes 只允许明确的新任务头变化，必须逐项核对主干权重。每次实验保存配置、数据来源、标签映射和模型来源。训练未结束时报告实际状态。
+
+多分类专用入口为一般任务显式设置 auc_mode: ovr，使用 macro OVR AUC。兼容旧任务的 auto 模式在四分类时沿用 ID 0 对其余类别的业务 AUC，只有用户确认该语义时使用 merged_zero。记录 AUC 定义后再比较实验。

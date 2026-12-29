@@ -1,20 +1,10 @@
 # 配置决策参考（run_classification.py）
 
-## 模型选择（models/ 目录）
+## 模型选择（models/ 仅作代码参考）
 
-| 目录 | 语义 | 适用 |
-|---|---|---|
-| `gte-large-en-v1.5` | 官方权重 + 官方配置（unpad/meff 关） | 需要"官方权重直接微调"的基线 |
-| `gte-large-eval-fixed` | 官方权重 + unpad 提速（unpad/meff 开） | 同上但更快；须 CUDA + fp16/bf16 |
-| `gte-new` | 深度改造架构（GQA/silu/RMSNorm/yarn），从头训 | 复现自研架构实验 |
-| `gte-new-fa2` | 双后端 attention（flash-attn 优先，SDPA 回落） | 装了 flash-attn 的机器 |
-| `gte-new-orig-npu` | 昇腾 NPU fusion_attention 适配 | NPU 集群 |
+微调只加载用户提供的预训练模型，后端适配见 [attention.md](attention.md)。
 
-选择原则：做"官方权重 vs 从头训"对比实验时，基线用 `gte-large-en-v1.5`
-（或提速版 `gte-large-eval-fixed`），自研侧用 `gte-new`。混用其他变体会引入
-无关变量。
-
-## padding × 注意力后端矩阵
+## 仅适用于带以下配置的 GTE 变体：padding × 注意力后端矩阵
 
 脚本侧 `pad_to_max_length` 决定进模型前 batch 里的 padding 量；模型侧
 `unpad_inputs` 决定模型内是否剥掉 padding；`use_memory_efficient_attention`
@@ -69,7 +59,6 @@ eval_{metric}_{label}              # per-label 指标
 3. `pad_to_max_length: false`（模型侧无 unpad 时，配 `group_by_length: true`）
 4. `per_device_eval_batch_size` 上调（eval/predict 无梯度无反传，可以远大于 train batch）
 5. 多卡 `torchrun`
-6. 换 `gte-large-eval-fixed`（unpad + meff，前提 fp16 + CUDA）
 7. `dataloader_num_workers: 4`（collate 阶段 CPU 并行）、`use_fast_tokenizer: true`
 
 ## 混合精度
