@@ -34,6 +34,7 @@ import os
 import random
 import sys
 import warnings
+from finetune_checks import ordered_labels, validate_float_labels, check_split_isolation, record_training_run, check_backbone_loading
 from dataclasses import dataclass, field
 
 import datasets
@@ -197,6 +198,8 @@ class DataTrainingArguments:
         default=None, metadata={"help": "Comma-separated paths to csv or json validation files. Supports single or multiple files."}
     )
     test_file: str | None = field(default=None, metadata={"help": "Comma-separated paths to csv or json test files for prediction. Supports single or multiple files."})
+
+    auc_mode: str = field(default="auto", metadata={"help": "auto preserves legacy four-class merged AUC; ovr uses macro one-vs-rest; merged_zero compares ID 0 against other IDs"})
 
     def __post_init__(self):
         if self.dataset_name is None:
@@ -479,6 +482,9 @@ def main():
             if data_args.label_column_name in raw_datasets[key].features:
                 raw_datasets[key] = raw_datasets[key].rename_column(data_args.label_column_name, "label")
 
+    if training_args.do_train:
+        check_split_isolation(raw_datasets, data_args.text_column_names)
+
     # Trying to have good defaults here, don't hesitate to tweak to your needs.
     # predict-only 路径：label 信息直接从 model.config 读取，跳过数据驱动 label 发现。
     # test_file 可不带 label 列；config.label2id / problem_type 在训练时已写入 config.json。
@@ -497,7 +503,7 @@ def main():
                 "predict-only 模式要求 model.config 含 label2id；"
                 "请确认 model_name_or_path 指向含 config.json 的训练产物目录。"
             )
-        label_list = sorted(str(k) for k in label2id.keys())
+        label_list = ordered_labels(_config_preloaded)
         num_labels = len(label_list)
         if num_labels <= 1:
             raise ValueError("You need more than one label to do classification.")
@@ -511,23 +517,20 @@ def main():
         # Cast float labels to int for classification (e.g., 1.0-5.0 -> 1-5)
         if getattr(_label_feature, "dtype", None) in ["float32", "float64"]:
             logger.info("Label dtype is float, casting to int32 for multiclass classification.")
+            validate_float_labels(raw_datasets)
             features = raw_datasets["train"].features.copy()
             features.update({"label": Value("int32")})
             for split in raw_datasets:
                 if "label" in raw_datasets[split].features:
                     raw_datasets[split] = raw_datasets[split].cast(features)
 
-        # Build label list from union of train + all val/test splits (avoid unseen labels)
+        # Discover labels from training data only.
         label_list = get_label_list(raw_datasets, split="train")
         for split in raw_datasets:
-            if split.startswith("validation") or split == "test":
-                val_or_test_labels = get_label_list(raw_datasets, split=split)
-                diff = set(val_or_test_labels).difference(set(label_list))
-                if len(diff) > 0:
-                    logger.warning(
-                        f"Labels {diff} in {split} set but not in training set, adding them to the label list"
-                    )
-                    label_list += list(diff)
+            if split.startswith("validation"):
+                unknown = set(get_label_list(raw_datasets, split=split)) - set(label_list)
+                if unknown:
+                    raise ValueError(f"{split}: labels absent from training: {sorted(unknown)}")
         # if label is -1, we throw a warning and remove it from the label list
         for label in label_list:
             if label == "-1":
@@ -592,7 +595,7 @@ def main():
             )
 
     if model_args.model_name_or_path:
-        model = AutoModelForSequenceClassification.from_pretrained(
+        model, loading_info = AutoModelForSequenceClassification.from_pretrained(
             model_args.model_name_or_path,
             from_tf=bool(".ckpt" in model_args.model_name_or_path),
             config=config,
@@ -601,12 +604,16 @@ def main():
             token=model_args.token,
             trust_remote_code=model_args.trust_remote_code,
             ignore_mismatched_sizes=model_args.ignore_mismatched_sizes,
+            output_loading_info=True,
         )
     else:
         logger.info("model_name_or_path is None, initializing model from config (random weights)")
         model = AutoModelForSequenceClassification.from_config(
             config, trust_remote_code=model_args.trust_remote_code
         )
+
+    if model_args.model_name_or_path:
+        check_backbone_loading(model, loading_info)
 
     # Padding strategy
     if data_args.pad_to_max_length:
@@ -618,6 +625,8 @@ def main():
     # for training ,we will update the config with label infos,
     # if do_train is not set, we will use the label infos in the config
     if training_args.do_train:
+        if set(model.config.label2id or {}) == set(label_list):
+            label_list = ordered_labels(model.config)
         label_to_id = {v: i for i, v in enumerate(label_list)}
         # update config with label infos
         if model.config.label2id != label_to_id:
@@ -631,6 +640,7 @@ def main():
         logger.info("using label infos in the model config")
         logger.info(f"label2id: {model.config.label2id}")
         label_to_id = model.config.label2id
+        label_list = ordered_labels(model.config)
 
     if data_args.max_seq_length > tokenizer.model_max_length:
         logger.warning(
@@ -771,23 +781,22 @@ def main():
         # accuracy: 4 类 argmax
         result = {"accuracy": accuracy_score(p.label_ids, pred_indices)}
 
-        # AUC: 二分类合并 — label 0 为负类，label 1/2/3 合并为正类（概率求和）
-        # 硬编码 4 分类专用逻辑
-        if probs.shape[1] != 4:
-            raise RuntimeError(
-                f"硬编码 4 分类 AUC 需要 4 个类别的概率，但模型输出 {probs.shape[1]} 个。"
-                f"请检查数据 label 是否为 0/1/2/3。"
-            )
-        binary_labels = (p.label_ids != 0).astype(int)
-        positive_probs = probs[:, 1:].sum(axis=1)  # label 1/2/3 合并
+        mode = data_args.auc_mode
+        if mode not in ("auto", "ovr", "merged_zero"):
+            raise ValueError(f"Unsupported auc_mode: {mode}")
+        merged = mode == "merged_zero" or (mode == "auto" and probs.shape[1] == 4)
         try:
-            auc = roc_auc_score(binary_labels, positive_probs)
-            result["auc"] = auc if not np.isnan(auc) else 0.0
-        except ValueError as e:
-            raise RuntimeError(
-                f"无法计算 AUC (label 0 vs 1/2/3 合并): {e}。"
-                f"请检查验证集是否同时包含 label 0 和 label 1/2/3 的样本。"
-            ) from e
+            if merged:
+                auc = roc_auc_score((p.label_ids != 0).astype(int), probs[:, 1:].sum(axis=1))
+            elif probs.shape[1] == 2:
+                auc = roc_auc_score(p.label_ids, probs[:, 1])
+            else:
+                auc = roc_auc_score(p.label_ids, probs, labels=np.arange(probs.shape[1]), multi_class="ovr", average="macro")
+            if not np.isfinite(auc):
+                raise ValueError("AUC is undefined; check validation class coverage")
+            result["auc"] = float(auc)
+        except ValueError as error:
+            raise RuntimeError(f"Cannot compute {mode} AUC: {error}. Check validation class coverage.") from error
         return result
 
     # Data collator will default to DataCollatorWithPadding when the tokenizer is passed to Trainer, so we change it if
@@ -820,6 +829,7 @@ def main():
             if last_checkpoint is not None:
                 checkpoint = last_checkpoint
                 logger.info(f"Resuming from latest checkpoint: {checkpoint}")
+        record_training_run(training_args.output_dir, checkpoint, raw_datasets, model_args, data_args, training_args)
         train_result = trainer.train(resume_from_checkpoint=checkpoint)
         metrics = train_result.metrics
         max_train_samples = (
@@ -857,8 +867,14 @@ def main():
             if "label" in predict_dataset.features:
                 predict_dataset = predict_dataset.remove_columns("label")
 
+            filename = "predict_results.csv" if len(predict_datasets) == 1 else f"predict_results_{split_name}.csv"
+            prediction_path = os.path.join(training_args.output_dir, filename)
+            if os.path.exists(prediction_path) and not training_args.overwrite_output_dir:
+                raise FileExistsError(f"{prediction_path} exists. Choose a fresh output_dir or explicitly allow overwrite.")
             predict_result = trainer.predict(predict_dataset, metric_key_prefix="predict")
             raw_predictions = predict_result.predictions
+            if isinstance(raw_predictions, tuple):
+                raw_predictions = raw_predictions[0]
 
             existing_cols = list(predict_dataset.features.keys())
             drop_cols = [c for c in cols_to_remove if c in existing_cols]

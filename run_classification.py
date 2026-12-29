@@ -34,6 +34,7 @@ import os
 import random
 import sys
 import warnings
+from finetune_checks import ordered_labels, validate_float_labels, check_split_isolation, record_training_run, check_backbone_loading
 from dataclasses import dataclass, field
 
 import datasets
@@ -508,6 +509,9 @@ def main():
             if data_args.label_column_name in raw_datasets[key].features:
                 raw_datasets[key] = raw_datasets[key].rename_column(data_args.label_column_name, "label")
 
+    if training_args.do_train:
+        check_split_isolation(raw_datasets, data_args.text_column_names)
+
     # Trying to have good defaults here, don't hesitate to tweak to your needs.
     # predict-only 路径：label 信息直接从 model.config 读取，跳过数据驱动 label 发现。
     # test_file 可不带 label 列；config.label2id / problem_type 在训练时已写入 config.json。
@@ -520,18 +524,12 @@ def main():
             token=model_args.token,
             trust_remote_code=model_args.trust_remote_code,
         )
-        label2id = _config_preloaded.label2id or {}
-        if not label2id:
-            raise ValueError(
-                "predict-only 模式要求 model.config 含 label2id；"
-                "请确认 model_name_or_path 指向含 config.json 的训练产物目录。"
-            )
-        label_list = sorted(str(k) for k in label2id.keys())
-        num_labels = len(label_list)
-        if num_labels <= 1:
-            raise ValueError("You need more than one label to do classification.")
         is_regression = (_config_preloaded.problem_type == "regression")
         is_multi_label = (_config_preloaded.problem_type == "multi_label_classification")
+        label_list = None if is_regression else ordered_labels(_config_preloaded)
+        num_labels = 1 if is_regression else len(label_list)
+        if not is_regression and num_labels <= 1:
+            raise ValueError("You need more than one label to do classification.")
         logger.info(
             f"predict-only: loaded {num_labels} labels from model.config.label2id "
             f"(problem_type={_config_preloaded.problem_type})"
@@ -566,6 +564,7 @@ def main():
             # Cast float labels to int for classification (e.g., 0.0/1.0 -> 0/1)
             if not _is_list_label and getattr(_label_feature, "dtype", None) in ["float32", "float64"]:
                 logger.info("Label dtype is float, casting to int32 for classification.")
+                validate_float_labels(raw_datasets)
                 features = raw_datasets["train"].features.copy()
                 features.update({"label": Value("int32")})
                 for split in raw_datasets:
@@ -575,20 +574,13 @@ def main():
             if _is_list_label:  # multi-label classification
                 is_multi_label = True
                 logger.info("Label type is list, doing multi-label classification")
-            # Trying to find the number of labels in a multi-label classification task
-            # We have to deal with common cases that labels appear in the training set but not in the validation/test set.
-            # So we build the label list from the union of labels in train/val/test.
+            # Discover task labels exclusively from training data.
             label_list = get_label_list(raw_datasets, split="train")
             for split in raw_datasets:
-                if split.startswith("validation") or split == "test":
-                    val_or_test_labels = get_label_list(raw_datasets, split=split)
-                    diff = set(val_or_test_labels).difference(set(label_list))
-                    if len(diff) > 0:
-                        # add the labels that appear in val/test but not in train, throw a warning
-                        logger.warning(
-                            f"Labels {diff} in {split} set but not in training set, adding them to the label list"
-                        )
-                        label_list += list(diff)
+                if split.startswith("validation"):
+                    unknown = set(get_label_list(raw_datasets, split=split)) - set(label_list)
+                    if unknown:
+                        raise ValueError(f"{split}: labels absent from training: {sorted(unknown)}")
             # if label is -1, we throw a warning and remove it from the label list
             for label in label_list:
                 if label == "-1":
@@ -660,7 +652,7 @@ def main():
             )
 
     if model_args.model_name_or_path:
-        model = AutoModelForSequenceClassification.from_pretrained(
+        model, loading_info = AutoModelForSequenceClassification.from_pretrained(
             model_args.model_name_or_path,
             from_tf=bool(".ckpt" in model_args.model_name_or_path),
             config=config,
@@ -669,12 +661,16 @@ def main():
             token=model_args.token,
             trust_remote_code=model_args.trust_remote_code,
             ignore_mismatched_sizes=model_args.ignore_mismatched_sizes,
+            output_loading_info=True,
         )
     else:
         logger.info("model_name_or_path is None, initializing model from config (random weights)")
         model = AutoModelForSequenceClassification.from_config(
             config, trust_remote_code=model_args.trust_remote_code
         )
+
+    if model_args.model_name_or_path:
+        check_backbone_loading(model, loading_info)
 
     # Padding strategy
     if data_args.pad_to_max_length:
@@ -686,6 +682,8 @@ def main():
     # for training ,we will update the config with label infos,
     # if do_train is not set, we will use the label infos in the config
     if training_args.do_train and not is_regression:  # classification, training
+        if set(model.config.label2id or {}) == set(label_list):
+            label_list = ordered_labels(model.config)
         label_to_id = {v: i for i, v in enumerate(label_list)}
         # update config with label infos
         if model.config.label2id != label_to_id:
@@ -699,6 +697,7 @@ def main():
         logger.info("using label infos in the model config")
         logger.info(f"label2id: {model.config.label2id}")
         label_to_id = model.config.label2id
+        label_list = ordered_labels(model.config)
     else:  # regression
         label_to_id = None
 
@@ -861,6 +860,7 @@ def main():
             preds = np.squeeze(preds)
             return {"mse": mean_squared_error(p.label_ids, preds)}
         elif is_multi_label:
+            probabilities = scipy.special.expit(preds)
             preds = (preds > 0).astype(int)
             result = {"f1": f1_score(p.label_ids, preds, average="micro")}
             # Compute per-label AUC and KS
@@ -869,15 +869,17 @@ def main():
                 for i in range(n_labels):
                     label_name = label_list[i] if label_list else str(i)
                     try:
-                        auc = roc_auc_score(p.label_ids[:, i], preds[:, i])
-                        result[f"auc_{label_name}"] = auc if not np.isnan(auc) else 0.0
+                        auc = roc_auc_score(p.label_ids[:, i], probabilities[:, i])
+                        if not np.isfinite(auc):
+                            raise ValueError("AUC is undefined; validation requires positive and negative examples")
+                        result[f"auc_{label_name}"] = float(auc)
                     except ValueError as e:
                         raise RuntimeError(
                             f"无法计算标签 '{label_name}' 的 AUC 指标: {e}。"
                             f"请检查验证集是否包含足够多的正负样本。"
                         ) from e
                     try:
-                        fpr, tpr, _ = roc_curve(p.label_ids[:, i], preds[:, i])
+                        fpr, tpr, _ = roc_curve(p.label_ids[:, i], probabilities[:, i])
                         result[f"ks_{label_name}"] = float(np.max(tpr - fpr))
                     except ValueError as e:
                         raise RuntimeError(
@@ -893,13 +895,17 @@ def main():
             result = {}
             if metric_name == "accuracy":
                 result["accuracy"] = accuracy_score(p.label_ids, preds)
+            elif metric_name == "f1":
+                result["f1"] = f1_score(p.label_ids, preds, average="binary" if probs.shape[1] == 2 else "macro", zero_division=0)
             elif metric_name == "auc":
                 try:
                     if probs.shape[1] == 2:
                         score = roc_auc_score(p.label_ids, probs[:, 1])
                     else:
                         score = roc_auc_score(p.label_ids, probs, multi_class="ovr")
-                    result["auc"] = score if not np.isnan(score) else 0.0
+                    if not np.isfinite(score):
+                        raise ValueError("AUC is undefined; check validation class coverage")
+                    result["auc"] = float(score)
                 except ValueError as e:
                     raise RuntimeError(
                         f"无法计算 AUC 指标: {e}。请检查验证集是否包含所有类别样本。"
@@ -949,6 +955,7 @@ def main():
             if last_checkpoint is not None:
                 checkpoint = last_checkpoint
                 logger.info(f"Resuming from latest checkpoint: {checkpoint}")
+        record_training_run(training_args.output_dir, checkpoint, raw_datasets, model_args, data_args, training_args)
         train_result = trainer.train(resume_from_checkpoint=checkpoint)
         metrics = train_result.metrics
         max_train_samples = (
@@ -986,8 +993,14 @@ def main():
             if "label" in predict_dataset.features:
                 predict_dataset = predict_dataset.remove_columns("label")
 
+            filename = "predict_results.csv" if len(predict_datasets) == 1 else f"predict_results_{split_name}.csv"
+            prediction_path = os.path.join(training_args.output_dir, filename)
+            if os.path.exists(prediction_path) and not training_args.overwrite_output_dir:
+                raise FileExistsError(f"{prediction_path} exists. Choose a fresh output_dir or explicitly allow overwrite.")
             predict_result = trainer.predict(predict_dataset, metric_key_prefix="predict")
             raw_predictions = predict_result.predictions
+            if isinstance(raw_predictions, tuple):
+                raw_predictions = raw_predictions[0]
 
             existing_cols = list(predict_dataset.features.keys())
             drop_cols = [c for c in cols_to_remove if c in existing_cols]
@@ -1001,7 +1014,7 @@ def main():
             out_df = predict_dataset.to_pandas()
 
             if is_regression:
-                out_df["prediction"] = np.squeeze(raw_predictions)
+                out_df["prediction"] = np.asarray(raw_predictions).reshape(-1)
             elif is_multi_label:
                 probs = scipy.special.expit(raw_predictions)
                 for i, label in enumerate(label_list):
